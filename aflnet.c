@@ -366,61 +366,96 @@ region_t* extract_requests_dicom(unsigned char* buf, unsigned int buf_size, unsi
   return regions;
 }
 
+static int dns_skip_name(const unsigned char *buf, unsigned int limit,
+                         unsigned int *cursor_ref)
+{
+  unsigned int cursor = *cursor_ref;
+
+  /* A name in a message is at most 255 bytes, so 128 labels is ample. */
+  for (unsigned int labels = 0; labels < 128; ++labels) {
+    if (cursor >= limit) return 0;
+    unsigned char len = buf[cursor];
+    if (len == 0) {
+      *cursor_ref = cursor + 1;
+      return 1;
+    }
+    if ((len & 0xC0) == 0xC0) {
+      if (limit - cursor < 2) return 0;
+      *cursor_ref = cursor + 2;
+      return 1;
+    }
+    if (len & 0xC0) return 0;
+    if (limit - cursor - 1 < len) return 0;
+    cursor += 1U + len;
+  }
+  return 0;
+}
+
+/* Returns the length of the DNS message at buf[start] by walking the header
+   counts, or 0 when the sections do not fit inside the buffer. */
+static unsigned int dns_message_length(const unsigned char *buf,
+                                       unsigned int buf_size,
+                                       unsigned int start)
+{
+  if (buf_size - start < 12) return 0;
+
+  const unsigned char *hdr = buf + start;
+  unsigned int qdcount = ((unsigned int)hdr[4] << 8) | hdr[5];
+  unsigned int rrcount = (((unsigned int)hdr[6] << 8) | hdr[7]) +
+                         (((unsigned int)hdr[8] << 8) | hdr[9]) +
+                         (((unsigned int)hdr[10] << 8) | hdr[11]);
+  unsigned int cursor = start + 12;
+
+  for (unsigned int i = 0; i < qdcount; ++i) {
+    if (!dns_skip_name(buf, buf_size, &cursor)) return 0;
+    if (buf_size - cursor < 4) return 0;
+    cursor += 4;
+  }
+  for (unsigned int i = 0; i < rrcount; ++i) {
+    if (!dns_skip_name(buf, buf_size, &cursor)) return 0;
+    if (buf_size - cursor < 10) return 0;
+    unsigned int rdlength = ((unsigned int)buf[cursor + 8] << 8) |
+                            buf[cursor + 9];
+    cursor += 10;
+    if (buf_size - cursor < rdlength) return 0;
+    cursor += rdlength;
+  }
+  return cursor - start;
+}
+
 region_t* extract_requests_dns(unsigned char* buf, unsigned int buf_size, unsigned int* region_count_ref)
 {
-  char *mem;
-  unsigned int mem_count = 0;
-  unsigned int mem_size = 1024;
   unsigned int region_count = 0;
   region_t *regions = NULL;
 
-  mem = (char *)ck_alloc(mem_size);
-
-  unsigned int cur_start = 0;
-  unsigned int cur_end = 0;
-  for (unsigned int byte_count = 0; byte_count < buf_size; byte_count++) {
-    memcpy(&mem[mem_count], buf + byte_count, 1);
-
-    // A DNS header is 12 bytes long & the 1st null byte after that indicates the end of the query.
-    if ((mem_count >= 12) && (*(mem+mem_count) == 0)) {
-      // 4 bytes left of the tail.
-      cur_end += 4;
-      byte_count += 4;
-      region_count++;
-      regions = (region_t *)ck_realloc(regions, region_count * sizeof(region_t));
-      regions[region_count - 1].start_byte = cur_start;
-      regions[region_count - 1].end_byte = cur_end;
-      regions[region_count - 1].state_sequence = NULL;
-      regions[region_count - 1].state_count = 0;
-
-      if (cur_end == buf_size - 1) break;
-
-      mem_count = 0;
-      cur_start = cur_end + 1;
-      cur_end = cur_start;
-    } else {
-      mem_count++;
-      cur_end++;
-
-      // Check if the last byte has been reached
-      if (cur_end == buf_size - 1) {
-        region_count++;
-        regions = (region_t *)ck_realloc(regions, region_count * sizeof(region_t));
-        regions[region_count - 1].start_byte = cur_start;
-        regions[region_count - 1].end_byte = cur_end;
-        regions[region_count - 1].state_sequence = NULL;
-        regions[region_count - 1].state_count = 0;
+  unsigned int start = 0;
+  while (start < buf_size) {
+    unsigned int end = buf_size - 1;
+    unsigned int length = dns_message_length(buf, buf_size, start);
+    if (length) {
+      end = start + length - 1;
+    } else if (buf_size - start >= 12) {
+      /* Counts that do not fit (usually after mutation) fall back to a
+         single-question boundary: QTYPE and QCLASS after the first root
+         label. Truncated tails stay in one bounded region instead of
+         manufacturing an end past the input. */
+      for (unsigned int cursor = start + 12; cursor < buf_size; ++cursor) {
+        if (buf[cursor] != 0) continue;
+        if (buf_size - cursor > 4) end = cursor + 4;
         break;
       }
-
-      if (mem_count == mem_size) {
-        // Enlarge the mem buffer
-        mem_size *= 2;
-        mem = (char *)ck_realloc(mem, mem_size);
-      }
     }
+
+    region_count++;
+    regions = (region_t *)ck_realloc(regions,
+                                      region_count * sizeof(region_t));
+    regions[region_count - 1].start_byte = start;
+    regions[region_count - 1].end_byte = end;
+    regions[region_count - 1].state_sequence = NULL;
+    regions[region_count - 1].state_count = 0;
+    if (end == buf_size - 1) break;
+    start = end + 1;
   }
-  if (mem) ck_free(mem);
 
   // In case region_count equals zero, it means that the structure of the buffer is broken
   // hence we create one region for the whole buffer
