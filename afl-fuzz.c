@@ -385,8 +385,8 @@ u64 messages_sent_total = 0, last_messages_sent_total = 0;
 double avg_msg_sent;
 
 /* Replay-only audit (hnp-replay delivery parity): HNPFUZZER_REPLAY_ONLY=1
-   delivers every queue entry once through the exact shm delivery path and
-   stops after the dry run.  HNPFUZZER_REPLAYABLE_DIR supplies each entry's
+   calibrates the saved queue through the shm delivery path and stops after
+   the dry run.  HNPFUZZER_REPLAYABLE_DIR supplies each entry's
    fuzzing-time message boundaries (the campaign's replayable-queue twin),
    so delivery is not re-split by the protocol parser.  messages_delivered
    counts only writes whose final chunk barrier completed -- the same
@@ -1260,6 +1260,8 @@ int send_over_shm()
   struct sockaddr_in serv_addr;
   struct sockaddr_in local_serv_addr;
   *is_M2 = 0;
+  messages_sent = 0;
+  messages_delivered = 0;
   
   //Clean up the server if needed
   if (cleanup_script) system(cleanup_script);
@@ -1313,8 +1315,6 @@ int send_over_shm()
   
   //write the request messages
   kliter_t(lms) *it;
-  messages_sent = 0;
-  messages_delivered = 0;
 
   for (it = kl_begin(kl_messages); it != kl_end(kl_messages); it = kl_next(it)) {
     *is_M2 = *is_M2 || messages_sent==M2_start_region_ID;
@@ -4011,33 +4011,35 @@ static void perform_dry_run(char** argv) {
     replay_depth_seen = 0;
     replay_depth_min = 0;
     res = calibrate_case(argv, q, use_mem, 0, 1);
+    ck_free(use_mem);
 
     if (depths) {
 
+      /* A completed calibration establishes a comparable depth even if
+         it found no new coverage. Transport/target failures do not. */
+      s32 depth = replay_depth_seen && (res == FAULT_NONE || res == FAULT_NOBITS)
+                    ? (s32)replay_depth_min : -1;
       if (strchr((char*)twin_name, '\t') || strchr((char*)twin_name, '\n'))
         FATAL("Replay audit input name cannot contain tabs or newlines");
-      if (fprintf(depths, "%s\t%d\n", twin_name,
-                  replay_depth_seen ? (s32)replay_depth_min : -1) < 0 ||
-          fflush(depths))
+      if (fprintf(depths, "%s\t%d\n", twin_name, depth) < 0 || fflush(depths))
         PFATAL("Unable to write replay depth evidence");
+
+    } else {
+
+      /* Normal dry runs use parsed regions for both delivery and state
+         annotations. Audit deliveries use the twin's independent framing
+         and only need the depth row. */
+      if (state_aware_mode) update_state_aware_variables(q, 1);
+
+      u8 *fn_replay = alloc_printf("%s/replayable-queue/%s", out_dir, basename(q->fname));
+      save_kl_messages_to_file(kl_messages, fn_replay, 1, kl_messages->size);
+      ck_free(fn_replay);
 
     }
 
-    ck_free(use_mem);
-
-    /* Update state-aware variables (e.g., state machine, regions and their annotations */
-    if (state_aware_mode) update_state_aware_variables(q, 1);
-
-    /* save the seed to file for replaying: the complete message list, not
-       just the messages delivered this round (see save_if_interesting) */
-    u8 *fn_replay = alloc_printf("%s/replayable-queue/%s", out_dir, basename(q->fname));
-    save_kl_messages_to_file(kl_messages, fn_replay, 1, kl_messages->size);
-    ck_free(fn_replay);
-
-    /* AFLNet delete the kl_messages */
     delete_kl_messages(kl_messages);
 
-    if (stop_soon) return;
+    if (stop_soon) break;
 
     if (res == crash_mode || res == FAULT_NOBITS)
       SAYF(cGRA "    len = %u, map size = %u, exec speed = %llu us\n" cRST,
@@ -4205,9 +4207,12 @@ static void perform_dry_run(char** argv) {
 
   }
 
+  if (depths && fclose(depths)) PFATAL("Unable to close replay depth evidence");
+  if (stop_soon) return;
+
   if (cal_failures) {
 
-    if (cal_failures == queued_paths)
+    if (!replay_only && cal_failures == queued_paths)
       FATAL("All test cases time out%s, giving up!",
             skip_crashes ? " or crash" : "");
 
@@ -9761,6 +9766,7 @@ int main(int argc, char** argv) {
 
   if (replay_only) {
 
+    if (stop_soon) return 1;
     OKF("Replay-only audit finished: %llu twins parsed",
         replay_twins_parsed);
     write_stats_file(0, 0, 0);

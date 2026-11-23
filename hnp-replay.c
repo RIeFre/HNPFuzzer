@@ -3,15 +3,14 @@
    once per replayable-queue entry so each target session starts from an
    independent process, exactly like the native coverage replay does.
 
-   The delivery loop is afl-fuzz.c's shm path (shm_write/shm_read and the
-   send_messages_to_target loop) with the M2 response-copy branch omitted:
-   fuzzing keeps sign[8] (is_M2) at 0 outside M2 mutations, so the faithful
-   client behavior is the futex barrier, not the data2 copy. */
+   Like the delivery audit, replay enables M2 response handling at the
+   first request. Responses are drained to preserve the transport handshake. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -34,6 +33,7 @@
 static msg *hr_session;
 static int *hr_netport, *hr_sign;
 static int hr_waiting_ms = WAITING_TIME;
+static uint64_t hr_deadline;
 static int hr_timed_out;
 static volatile sig_atomic_t hr_interrupted;
 static pid_t hr_child = -1;
@@ -100,17 +100,38 @@ static void hr_cleanup(void) {
   }
 }
 
-/* afl-fuzz.c shm_read() with is_M2 == 0: wait for the target's turn. */
-static int hr_shm_read(void) {
-  return shm_wait(&hr_session->state, SERVER, hr_waiting_ms) ? 1 : 0;
+static int hr_remaining_ms(uint64_t deadline) {
+  uint64_t now = hr_now_ms();
+  return now < deadline && !hr_interrupted ? (int)(deadline - now) : 0;
+}
+
+static bool hr_wait_for_turn(void) {
+  uint64_t deadline = hr_now_ms() + hr_waiting_ms;
+  if (deadline > hr_deadline) deadline = hr_deadline;
+  while (hr_remaining_ms(deadline)) {
+    if (atomic_load(&hr_session->state) != SERVER) return true;
+  }
+  return false;
+}
+
+static bool hr_shm_read(void) {
+  if (!hr_wait_for_turn()) return false;
+  if (!hr_sign[8]) return true;
+
+  while (hr_session->len2 > MAX_MSG_SIZE) {
+    hr_session->len2 -= MAX_MSG_SIZE;
+    shm_notify(&hr_session->state, SERVER);
+    if (!hr_wait_for_turn()) return false;
+  }
+  hr_session->len2 = 0;
+  return true;
 }
 
 /* afl-fuzz.c shm_write(): len on full delivery, 0 on a timed-out first
    wait, -1 once the target ended the session. */
 static int hr_shm_write(const char *mem, unsigned len) {
   int remain, p;
-  shm_wait(&hr_session->state, SERVER, hr_waiting_ms);
-  if (errno == ETIMEDOUT) return 0;
+  if (!hr_wait_for_turn()) return 0;
   if (hr_session->is_end) return -1;
   hr_session->len1 = len;
   for (remain = len, p = 0; remain > 0; ) {
@@ -126,7 +147,7 @@ static int hr_shm_write(const char *mem, unsigned len) {
     }
     do {
       shm_notify(&hr_session->state, SERVER);
-      if (shm_wait(&hr_session->state, SERVER, hr_waiting_ms)) {
+      if (!hr_wait_for_turn()) {
         hr_session->is_end = 8;
         shm_notify(&hr_session->state, SERVER);
         return -1;
@@ -173,17 +194,27 @@ static void hr_set_number(const char *name, int value) {
 }
 
 static int hr_connect(int type, unsigned port) {
-  struct sockaddr_in address;
-  hr_socket = socket(AF_INET, type, 0);
-  if (hr_socket < 0) hr_fail("cannot create socket");
-  memset(&address, 0, sizeof(address));
-  address.sin_family = AF_INET;
-  address.sin_port = htons(port);
-  address.sin_addr.s_addr = inet_addr("127.0.0.1");
-  int n;
-  for (n = 0; n < HR_CONNECT_TRIES; n++) {
+  struct sockaddr_in address = {
+    .sin_family = AF_INET,
+    .sin_port = htons(port),
+    .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+  };
+  for (int n = 0; n < HR_CONNECT_TRIES && hr_remaining_ms(hr_deadline); n++) {
+    hr_socket = socket(AF_INET, type | SOCK_NONBLOCK, 0);
+    if (hr_socket < 0) hr_fail("cannot create socket");
     if (connect(hr_socket, (struct sockaddr *)&address, sizeof(address)) == 0)
       return 0;
+    if (errno == EINPROGRESS) {
+      struct pollfd ready = { .fd = hr_socket, .events = POLLOUT };
+      int error;
+      socklen_t size = sizeof(error);
+      if (poll(&ready, 1, hr_remaining_ms(hr_deadline)) > 0 &&
+          getsockopt(hr_socket, SOL_SOCKET, SO_ERROR, &error, &size) == 0 &&
+          error == 0)
+        return 0;
+    }
+    close(hr_socket);
+    hr_socket = -1;
     usleep(1000);
   }
   return 1;
@@ -261,11 +292,8 @@ int main(int argc, char **argv) {
   memset(hr_session, 0, sizeof(msg));
   memset(hr_sign, 0, sizeof(int) * 9);
   *hr_netport = (int)port;
-  /* sign[5..7] exactly as afl-fuzz.c:2506-2509 sets them: terminate_child 0,
-     shm transport on, futex synchronization on. is_M2 (sign[8]) stays 0. */
-  hr_sign[5] = 0;
-  hr_sign[6] = 0;
-  hr_sign[7] = 0;
+  /* The zeroed shared flags select shm transport and keep M2 off until the
+     first request, so unsolicited responses follow the audit's behavior. */
   hr_set_number(SHM_ENV_MSG_VAR, hr_msg_id);
   hr_set_number(SHM_ENV_NETPORT_VAR, hr_netport_id);
   hr_set_number(SHM_ENV_CHECK_VAR, hr_check_id);
@@ -290,6 +318,7 @@ int main(int argc, char **argv) {
   hr_subreaper = true;
 
   uint64_t start = hr_now_ms();
+  hr_deadline = start + timeout_ms;
   hr_child = fork();
   if (hr_child < 0) hr_fail("fork failed");
   if (!hr_child) {
@@ -310,14 +339,13 @@ int main(int argc, char **argv) {
                              port);
   unsigned delivered = 0;
   int status = 0;
-  if (!connected) {
-    int early = hr_shm_read(); /* wait for the target to enter recv */
-    unsigned i;
-    for (i = 0; !early && i < count; i++) {
+  if (!connected && hr_shm_read()) {
+    hr_sign[8] = 1;
+    for (unsigned i = 0; i < count; i++) {
       int written = hr_shm_write((const char *)messages[i].data, messages[i].len);
-      if (written == (int)messages[i].len) delivered++;
       if (written != (int)messages[i].len) break;
-      early = hr_shm_read();
+      delivered++;
+      if (!hr_shm_read()) break;
     }
   }
   if (hr_session) {
@@ -332,7 +360,7 @@ int main(int argc, char **argv) {
        timeout may only classify an execution that never finished. */
     if (reaped == hr_child) break;
     if (reaped < 0 && errno != EINTR) hr_fail("waitpid failed");
-    if (hr_interrupted || hr_now_ms() - start >= timeout_ms) {
+    if (!hr_remaining_ms(hr_deadline)) {
       hr_timed_out = !hr_interrupted;
       kill(-hr_child, SIGKILL);
       kill(hr_child, SIGKILL);
