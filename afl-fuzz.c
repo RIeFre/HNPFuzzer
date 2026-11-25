@@ -397,6 +397,8 @@ u8  replay_depth_seen = 0;
 u8  replay_only = 0;
 u8* replayable_dir = NULL;
 u64 replay_twins_parsed = 0;
+static u64 replay_child_starts;
+static u64 replay_child_resumes;
 EXP_ST u8 session_virgin_bits[MAP_SIZE];     /* Regions yet untouched while the SUT is still running */
 EXP_ST u8 *cleanup_script; /* script to clean up the environment of the SUT -- make fuzzing more deterministic */
 EXP_ST u8 *netns_name; /* network namespace name to run server in */
@@ -3473,6 +3475,8 @@ static u8 run_target(char** argv, u32 timeout) {
 
   int status = 0;
   u32 tb4;
+  /* A child PID survives the previous execution only if it stopped. */
+  s32 replay_stopped_pid = replay_only && !prev_timed_out ? child_pid : 0;
 
   child_timed_out = 0;
 
@@ -3620,6 +3624,11 @@ static u8 run_target(char** argv, u32 timeout) {
       RPFATAL(res, "Unable to communicate with fork server (OOM?)");
 
     }
+  }
+
+  if (replay_only) {
+    if (child_pid == replay_stopped_pid) replay_child_resumes++;
+    else replay_child_starts++;
   }
 
   int status2=0;
@@ -4823,7 +4832,10 @@ static void write_stats_file(double bitmap_cvg, double stability, double eps) {
 
   if (replay_only)
     fprintf(f, "replay_only       : 1\n"
-               "replay_twins_parsed : %llu\n", replay_twins_parsed);
+               "replay_twins_parsed : %llu\n"
+               "replay_child_starts : %llu\n"
+               "replay_child_resumes : %llu\n",
+            replay_twins_parsed, replay_child_starts, replay_child_resumes);
 
   fclose(f);
 

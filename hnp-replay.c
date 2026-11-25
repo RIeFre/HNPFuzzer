@@ -28,7 +28,6 @@
 #include "sock2shm_utils.h"
 
 #define HR_MAX_MESSAGES 1024
-#define HR_CONNECT_TRIES 1000
 
 static msg *hr_session;
 static int *hr_netport, *hr_sign;
@@ -108,10 +107,10 @@ static int hr_remaining_ms(uint64_t deadline) {
 static bool hr_wait_for_turn(void) {
   uint64_t deadline = hr_now_ms() + hr_waiting_ms;
   if (deadline > hr_deadline) deadline = hr_deadline;
-  while (hr_remaining_ms(deadline)) {
+  for (;;) {
     if (atomic_load(&hr_session->state) != SERVER) return true;
+    if (!hr_remaining_ms(deadline)) return false;
   }
-  return false;
 }
 
 static bool hr_shm_read(void) {
@@ -193,13 +192,42 @@ static void hr_set_number(const char *name, int value) {
   if (setenv(name, text, 1)) hr_fail("setenv failed");
 }
 
-static int hr_connect(int type, unsigned port) {
+static bool hr_check_child_exited(int *status, bool *reaped) {
+  if (*reaped) return true;
+  pid_t done = waitpid(hr_child, status, WNOHANG);
+  if (done == hr_child) {
+    *reaped = true;
+    return true;
+  }
+  if (done < 0 && errno != EINTR) hr_fail("waitpid failed");
+  return false;
+}
+
+/* UDP connect() returns 0 immediately without checking whether the server has
+   bound the port or even finished execvp(), so wait until sock2shm's bind()
+   runs session_init() (setting is_init = 1) before entering the short
+   hr_waiting_ms turn wait. */
+static bool hr_wait_udp_ready(int *status, bool *reaped) {
+  while (hr_remaining_ms(hr_deadline)) {
+    if (__atomic_load_n(&hr_session->is_init, __ATOMIC_ACQUIRE))
+      return true;
+    if (hr_check_child_exited(status, reaped))
+      return false;
+    struct timespec pause = { .tv_nsec = 1000000 };
+    nanosleep(&pause, NULL);
+  }
+  return __atomic_load_n(&hr_session->is_init, __ATOMIC_ACQUIRE) != 0;
+}
+
+static int hr_connect(int type, unsigned port, int *status, bool *reaped) {
   struct sockaddr_in address = {
     .sin_family = AF_INET,
     .sin_port = htons(port),
     .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
   };
-  for (int n = 0; n < HR_CONNECT_TRIES && hr_remaining_ms(hr_deadline); n++) {
+  while (hr_remaining_ms(hr_deadline)) {
+    if (hr_check_child_exited(status, reaped))
+      return 1;
     hr_socket = socket(AF_INET, type | SOCK_NONBLOCK, 0);
     if (hr_socket < 0) hr_fail("cannot create socket");
     if (connect(hr_socket, (struct sockaddr *)&address, sizeof(address)) == 0)
@@ -215,7 +243,8 @@ static int hr_connect(int type, unsigned port) {
     }
     close(hr_socket);
     hr_socket = -1;
-    usleep(1000);
+    struct timespec pause = { .tv_nsec = 1000000 };
+    nanosleep(&pause, NULL);
   }
   return 1;
 }
@@ -298,6 +327,7 @@ int main(int argc, char **argv) {
   hr_set_number(SHM_ENV_NETPORT_VAR, hr_netport_id);
   hr_set_number(SHM_ENV_CHECK_VAR, hr_check_id);
   if (setenv(ENV_PROTOCOL_TYPE, protocol, 1)) hr_fail("setenv failed");
+  unsetenv(ENV_IS_KILL);
   unsetenv("__AFL_SHM_ID");
 
   const char *previous_preload = getenv("LD_PRELOAD");
@@ -333,12 +363,19 @@ int main(int argc, char **argv) {
   }
   setpgid(hr_child, hr_child);
 
-  /* The target binds a real socket; connect succeeding is the readiness
-     signal, as in the fuzzer's retry loop. */
-  int connected = hr_connect(!strcmp(protocol, "UDP") ? SOCK_DGRAM : SOCK_STREAM,
-                             port);
-  unsigned delivered = 0;
+  /* For TCP, connect() succeeding proves the target bound and listened.
+     For UDP, connect() always returns 0 immediately, so wait for sock2shm's
+     session_init() first. */
+  bool is_udp = !strcmp(protocol, "UDP");
+  bool reaped = false;
+  bool stopped_cleanly = false;
   int status = 0;
+  int connected = 1;
+  if (!is_udp || hr_wait_udp_ready(&status, &reaped)) {
+    connected = hr_connect(is_udp ? SOCK_DGRAM : SOCK_STREAM, port,
+                           &status, &reaped);
+  }
+  unsigned delivered = 0;
   if (!connected && hr_shm_read()) {
     hr_sign[8] = 1;
     for (unsigned i = 0; i < count; i++) {
@@ -354,17 +391,36 @@ int main(int argc, char **argv) {
   }
   if (hr_socket >= 0) { close(hr_socket); hr_socket = -1; }
 
-  for (;;) {
-    pid_t reaped = waitpid(hr_child, &status, WNOHANG);
-    /* A reaped child's own exit status wins even at the deadline; the
+  while (!reaped) {
+    pid_t done = waitpid(hr_child, &status, WNOHANG | WUNTRACED);
+    /* A reaped child's own exit/stop status wins even at the deadline; the
        timeout may only classify an execution that never finished. */
-    if (reaped == hr_child) break;
-    if (reaped < 0 && errno != EINTR) hr_fail("waitpid failed");
+    if (done == hr_child) {
+      if (WIFSTOPPED(status)) {
+        if (WSTOPSIG(status) == SIGSTOP) {
+          /* sock2shm's suspend() raises SIGSTOP once a TCP target finishes
+             the session and returns to its accept/poll loop. Terminate the
+             stopped child immediately instead of waiting out hr_deadline. */
+          stopped_cleanly = true;
+          kill(-hr_child, SIGKILL);
+          kill(hr_child, SIGKILL);
+          while (waitpid(hr_child, NULL, 0) < 0 && errno == EINTR) {}
+          reaped = true;
+          break;
+        }
+        kill(hr_child, SIGCONT);
+      } else {
+        reaped = true;
+        break;
+      }
+    }
+    if (done < 0 && errno != EINTR) hr_fail("waitpid failed");
     if (!hr_remaining_ms(hr_deadline)) {
       hr_timed_out = !hr_interrupted;
       kill(-hr_child, SIGKILL);
       kill(hr_child, SIGKILL);
       while (waitpid(hr_child, &status, 0) < 0 && errno == EINTR) {}
+      reaped = true;
       break;
     }
     struct timespec pause = { .tv_nsec = 1000000 };
@@ -392,8 +448,11 @@ int main(int argc, char **argv) {
     struct timespec pause = { .tv_nsec = 1000000 };
     nanosleep(&pause, NULL);
   }
+  int sig = stopped_cleanly ? 0 : (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+  int target_exit = stopped_cleanly ? 0 :
+                    (WIFEXITED(status) ? WEXITSTATUS(status) : -1);
   int result = hr_interrupted ? 128 + hr_interrupted : hr_timed_out ? 124 :
-               WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+               sig ? 128 + sig : target_exit >= 0 ? target_exit : 1;
   bool started = hr_session && hr_session->is_init;
   if (metadata_file) {
     fprintf(metadata_file,
@@ -402,9 +461,7 @@ int main(int argc, char **argv) {
             "\"interrupted_signal\":%d,\"cleanup_complete\":%s,"
             "\"elapsed_ms\":%llu,\"result\":%d}\n",
             started ? "true" : "false", count, delivered,
-            hr_timed_out ? "true" : "false",
-            WIFSIGNALED(status) ? WTERMSIG(status) : 0,
-            WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+            hr_timed_out ? "true" : "false", sig, target_exit,
             (int)hr_interrupted, cleanup_complete ? "true" : "false",
             (unsigned long long)(hr_now_ms() - start), result);
     if (fclose(metadata_file)) hr_fail("cannot write metadata");

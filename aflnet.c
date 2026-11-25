@@ -2075,16 +2075,17 @@ void str_rtrim(char* a_str)
 
 int parse_net_config(u8* net_config, u8* protocol, u8** ip_address, u32* port)
 {
-  char  buf[80];
+  char  buf[81];
   char **tokens;
   int tokenCount = 3;
 
   tokens = (char**)malloc(sizeof(char*) * (tokenCount));
 
-  if (strlen(net_config) > 80) return 1;
+  size_t len = strlen(net_config);
+  if (len >= sizeof(buf)) return 1;
 
-  strncpy(buf, net_config, strlen(net_config));
-   str_rtrim(buf);
+  memcpy(buf, net_config, len + 1);
+  str_rtrim(buf);
 
   if (!str_split(buf, "/", tokens, tokenCount))
   {
