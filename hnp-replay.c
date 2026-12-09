@@ -7,6 +7,7 @@
    first request. Responses are drained to preserve the transport handshake. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -46,6 +47,58 @@ static void hr_fail(const char *message) {
 }
 
 static void hr_signal(int number) { hr_interrupted = number; }
+
+/* Session end: every fuzzer's coverage replay sends a server SIGTERM when
+   the session is over and SIGKILL HR_STOP_BOUND_MS later. sock2shm (with
+   ENV_REPLAY_STOP) stops the target at the session end and is inert once
+   continued; SIGTERM follows when every thread sleeps in a real wait, or
+   HR_IDLE_CAP_MS after the continue. */
+#define HR_STOP_BOUND_MS 1000
+#define HR_IDLE_CAP_MS 200
+
+/* pid ignores signal_number (SIG_IGN): the stop would run nothing. */
+static bool hr_process_ignores(pid_t pid, int signal_number) {
+  char path[64], line[256];
+  snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+  FILE *status = fopen(path, "r");
+  if (!status) return false;
+  bool ignored = false;
+  while (fgets(line, sizeof(line), status)) {
+    unsigned long long mask;
+    if (sscanf(line, "SigIgn: %llx", &mask) == 1) {
+      ignored = (mask >> (signal_number - 1)) & 1ULL;
+      break;
+    }
+  }
+  fclose(status);
+  return ignored;
+}
+
+/* Every thread of pid sleeps interruptibly. */
+static bool hr_process_idle(pid_t pid) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
+  DIR *tasks = opendir(path);
+  if (!tasks) return true;
+  bool idle = true, any = false;
+  struct dirent *entry;
+  while (idle && (entry = readdir(tasks))) {
+    if (entry->d_name[0] == '.') continue;
+    char stat_path[sizeof(path) + 280], line[512];
+    snprintf(stat_path, sizeof(stat_path), "%s/%s/stat", path, entry->d_name);
+    FILE *stat = fopen(stat_path, "r");
+    if (!stat) continue;
+    size_t length = fread(line, 1, sizeof(line) - 1, stat);
+    fclose(stat);
+    line[length] = 0;
+    char *state = strrchr(line, ')');
+    if (!state || state[1] != ' ') continue;
+    any = true;
+    if (state[2] != 'S' && state[2] != 'Z') idle = false;
+  }
+  closedir(tasks);
+  return idle || !any;
+}
 
 static uint64_t hr_now_ms(void) {
   struct timespec now;
@@ -328,6 +381,7 @@ int main(int argc, char **argv) {
   hr_set_number(SHM_ENV_CHECK_VAR, hr_check_id);
   if (setenv(ENV_PROTOCOL_TYPE, protocol, 1)) hr_fail("setenv failed");
   unsetenv(ENV_IS_KILL);
+  if (setenv(ENV_REPLAY_STOP, "1", 1)) hr_fail("setenv failed");
   unsetenv("__AFL_SHM_ID");
 
   const char *previous_preload = getenv("LD_PRELOAD");
@@ -369,6 +423,8 @@ int main(int argc, char **argv) {
   bool is_udp = !strcmp(protocol, "UDP");
   bool reaped = false;
   bool stopped_cleanly = false;
+  bool stop_sent = false, stop_bound = false, stop_ignored = false;
+  uint64_t stop_sent_ms = 0, stop_end_ms = 0;
   int status = 0;
   int connected = 1;
   if (!is_udp || hr_wait_udp_ready(&status, &reaped)) {
@@ -398,13 +454,47 @@ int main(int argc, char **argv) {
     if (done == hr_child) {
       if (WIFSTOPPED(status)) {
         if (WSTOPSIG(status) == SIGSTOP) {
-          /* sock2shm's suspend() raises SIGSTOP once a TCP target finishes
-             the session and returns to its accept/poll loop. Terminate the
-             stopped child immediately instead of waiting out hr_deadline. */
+          /* sock2shm raises SIGSTOP once the target finishes the session
+             (TCP: back at its accept/poll; UDP: at the read after the last
+             datagram). Continue it, send SIGTERM once it blocks again, and
+             SIGKILL it after the bound instead of waiting out hr_deadline. */
           stopped_cleanly = true;
-          kill(-hr_child, SIGKILL);
-          kill(hr_child, SIGKILL);
-          while (waitpid(hr_child, NULL, 0) < 0 && errno == EINTR) {}
+          kill(-hr_child, SIGCONT);
+          kill(hr_child, SIGCONT);
+          uint64_t continued_ms = hr_now_ms();
+          bool ended = false;
+          for (;;) {
+            pid_t again = waitpid(hr_child, &status, WNOHANG);
+            if (again == hr_child) { ended = true; break; }
+            if (again < 0 && errno != EINTR) hr_fail("waitpid failed");
+            if (hr_interrupted) break;
+            uint64_t now_ms = hr_now_ms();
+            if (!stop_sent &&
+                (hr_process_idle(hr_child) ||
+                 now_ms - continued_ms >= HR_IDLE_CAP_MS)) {
+              stop_sent = true;
+              stop_sent_ms = now_ms;
+              if (hr_process_ignores(hr_child, SIGTERM)) {
+                stop_ignored = true;
+                break;
+              }
+              kill(-hr_child, SIGTERM);
+              kill(hr_child, SIGTERM);
+              /* A target that stopped again must run its handler. */
+              kill(-hr_child, SIGCONT);
+              kill(hr_child, SIGCONT);
+            }
+            if (stop_sent && now_ms - stop_sent_ms >= HR_STOP_BOUND_MS) break;
+            struct timespec pause = { .tv_nsec = 1000000 };
+            nanosleep(&pause, NULL);
+          }
+          if (!ended) {
+            stop_bound = !hr_interrupted && !stop_ignored;
+            kill(-hr_child, SIGKILL);
+            kill(hr_child, SIGKILL);
+            while (waitpid(hr_child, &status, 0) < 0 && errno == EINTR) {}
+          }
+          stop_end_ms = hr_now_ms();
           reaped = true;
           break;
         }
@@ -448,8 +538,14 @@ int main(int argc, char **argv) {
     struct timespec pause = { .tv_nsec = 1000000 };
     nanosleep(&pause, NULL);
   }
-  int sig = stopped_cleanly ? 0 : (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
-  int target_exit = stopped_cleanly ? 0 :
+  /* After the stop signal, an exit, death by SIGTERM or the bound's SIGKILL
+     is the session's normal end; another signal (a crash in shutdown code)
+     still counts. */
+  int raw_signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+  bool stop_crash = stopped_cleanly && raw_signal && raw_signal != SIGTERM &&
+                    raw_signal != SIGKILL;
+  int sig = stopped_cleanly ? (stop_crash ? raw_signal : 0) : raw_signal;
+  int target_exit = stopped_cleanly ? (stop_crash ? -1 : 0) :
                     (WIFEXITED(status) ? WEXITSTATUS(status) : -1);
   int result = hr_interrupted ? 128 + hr_interrupted : hr_timed_out ? 124 :
                sig ? 128 + sig : target_exit >= 0 ? target_exit : 1;
@@ -459,10 +555,14 @@ int main(int argc, char **argv) {
             "{\"started\":%s,\"messages\":%u,\"messages_delivered\":%u,"
             "\"timed_out\":%s,\"signal\":%d,\"target_exit\":%d,"
             "\"interrupted_signal\":%d,\"cleanup_complete\":%s,"
+            "\"stop\":\"%s\",\"stop_ms\":%lld,\"stop_bound\":%s,"
             "\"elapsed_ms\":%llu,\"result\":%d}\n",
             started ? "true" : "false", count, delivered,
             hr_timed_out ? "true" : "false", sig, target_exit,
             (int)hr_interrupted, cleanup_complete ? "true" : "false",
+            stop_ignored ? "ignored" : stop_sent ? "sent" : "none",
+            stop_sent ? (long long)(stop_end_ms - stop_sent_ms) : -1LL,
+            stop_bound ? "true" : "false",
             (unsigned long long)(hr_now_ms() - start), result);
     if (fclose(metadata_file)) hr_fail("cannot write metadata");
   }

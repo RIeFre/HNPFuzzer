@@ -195,6 +195,16 @@ static void setup_shm(){
     }
 }
 
+/* Replay stop (hnp-replay sets ENV_REPLAY_STOP): when the session ends, the
+   target stops (SIGSTOP) as usual, and once continued the interposition is
+   inert, so its next wait or read is a real call. hnp-replay sends SIGTERM
+   while the target blocks there, so a handler interrupts it as in an
+   unwrapped server (EINTR, or a restart under SA_RESTART). A datagram
+   session stops too instead of exiting, and a leaky target does not exit
+   after its only session. Fuzzing never sets it. */
+static int replay_stop;
+static volatile int replay_stopped;
+
 __attribute__((constructor)) void init_sock2shm(){
     #ifdef DEBUG_MODE
       original_fprintf=dlsym(RTLD_NEXT,"fprintf");
@@ -209,12 +219,13 @@ __attribute__((constructor)) void init_sock2shm(){
       is_kill=1;
     else
       is_kill=0;
+    replay_stop = getenv(ENV_REPLAY_STOP) != NULL;
     max_fd=MAX_FD;
     setup_shm();
 }
 
 static int check_fd(int fd,int target){
-  if(fd<0 || !fd_map || !session_msg->is_init)
+  if(replay_stopped || fd<0 || !fd_map || !session_msg->is_init)
     return 0;
   
   while(fd>=max_fd){
@@ -313,8 +324,17 @@ void session_init(){
 
 int session_end(){
   DO_LOG("%d session end %d %d %d %d\n",getpid(),session_msg->buf_size,session_msg->len1,session_msg->len2,session_msg->is_end);
-  if(socket_type==SOCK_DGRAM)
-    exit(0);
+  if(socket_type==SOCK_DGRAM){
+    if(!replay_stop)
+      exit(0);
+    if(!replay_stopped){
+      raise(SIGSTOP);
+      replay_stopped=1;
+    }
+    /* The read wrappers redo the call on the real socket. */
+    errno=EINTR;
+    return -1;
+  }
   errno=ECONNRESET;
 
   return -1;
@@ -323,7 +343,7 @@ int session_end(){
 static void check_global_state(){
   int i;
 
-  if(*is_mem_leaked>0 || *is_global_val_written>0){ // check if any long-term data is written or memory leaks occur
+  if(!replay_stop && (*is_mem_leaked>0 || *is_global_val_written>0)){ // check if any long-term data is written or memory leaks occur
     if(!original_close)
       original_close = dlsym(RTLD_NEXT,"close");
 
@@ -346,6 +366,8 @@ void suspend(){
   reset_loop_cnt();
   if(!is_kill && socket_type!=SOCK_DGRAM){  // Can't determine when to end a session in connectionless protocol udp
     raise(SIGSTOP);
+    if(replay_stop)
+      replay_stopped=1;
   }
 }
 
@@ -681,6 +703,10 @@ sighandler_t signal(int signum, sighandler_t handler){
   if(!original_signal)
     original_signal=dlsym(RTLD_NEXT,"signal");
   
+  /* Replay: the target's own disposition, so the stop signal meets what an
+     unwrapped server installed (SIG_IGN stays visible to hnp-replay). */
+  if(replay_stop)
+    return original_signal(signum,handler);
   if(signum<__SIGRTMIN){
     original_sighandlers[signum]=handler;
     original_signal(signum,new_sighandler);
@@ -875,6 +901,8 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout){
   
   if(!original_poll)
     original_poll=dlsym(RTLD_NEXT,"poll");
+  if(replay_stopped)
+    return original_poll(fds,nfds,timeout);
   
   for(i=0;i<nfds;i++){
     if(check_fd(fds[i].fd,SESSION_FD)){ //&& (epoll_event_op==EPOLLIN || (fds[i].events&POLLIN)==0)){
@@ -892,6 +920,8 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout){
       if(__sync_bool_compare_and_swap(connection_state,ENDING,UNINITIALIZED)){
         check_global_state();
         suspend();
+        if(replay_stopped)
+          return original_poll(fds,nfds,timeout);
       }
   }
   
@@ -937,6 +967,8 @@ int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const s
 
   if(!original_ppoll)
     original_ppoll=dlsym(RTLD_NEXT,"ppoll");
+  if(replay_stopped)
+    return original_ppoll(fds,nfds,tmo_p,sigmask);
 
   for(i=0;i<nfds;i++){
     if(check_fd(fds[i].fd,SESSION_FD)){
@@ -954,6 +986,8 @@ int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const s
       if(__sync_bool_compare_and_swap(connection_state,ENDING,UNINITIALIZED)){
         check_global_state();
         suspend();
+        if(replay_stopped)
+          return original_ppoll(fds,nfds,tmo_p,sigmask);
       }
   }
 
@@ -1073,6 +1107,11 @@ int epoll_wait(int epfd, struct epoll_event *events, // Really naive implementat
   static struct epoll_event event;
   int ret_val;
   
+  if(replay_stopped){
+    if(!original_epoll_wait)
+      original_epoll_wait = dlsym(RTLD_NEXT, "epoll_wait");
+    return original_epoll_wait(epfd,events,maxevents,timeout);
+  }
   if(check_fd(epfd,E_SESSION_FD) && !session_msg->is_end && epoll_loop_cnt<MAX_LOOP){ // Watch session sockets and it has higher priority.
     if(disable_shmsync)
       return original_epoll_wait(epfd,events,maxevents,timeout);
@@ -1130,6 +1169,8 @@ int select(int nfds, fd_set *restrict readfds,
   
   if(!original_select)
     original_select=dlsym(RTLD_NEXT,"select");
+  if(replay_stopped)
+    return original_select(nfds,readfds,writefds,exceptfds,timeout);
   
   if(readfds){
     if(session_fd>=0 && FD_ISSET(session_fd,readfds)){
@@ -1148,6 +1189,9 @@ int select(int nfds, fd_set *restrict readfds,
         if(__sync_bool_compare_and_swap(connection_state,ENDING,UNINITIALIZED)){
           check_global_state();
           suspend();
+          /* The session's descriptors are already cleared from the sets. */
+          if(replay_stopped)
+            return original_select(nfds,readfds,writefds,exceptfds,timeout);
         }
       }
       else if(!disable_shmsync) // accept() only creates 1 session
@@ -1258,6 +1302,8 @@ int accept(int sockfd, struct sockaddr *restrict addr, socklen_t *restrict addrl
   
   if(!original_accept)
     original_accept=dlsym(RTLD_NEXT,"accept");
+  if(replay_stopped)
+    return original_accept(sockfd,addr,addrlen);
   
   shm_wait(connection_state,RUNNING,-1);
   if(check_fd(sockfd,SERVER_FD)){
@@ -1296,6 +1342,8 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags){
   
   if(!original_accept4)
     original_accept4=dlsym(RTLD_NEXT,"accept4");
+  if(replay_stopped)
+    return original_accept4(sockfd,addr,addrlen,flags);
   
   #ifdef DEBUG_MODE
     if(__log_fd)
@@ -1421,6 +1469,8 @@ ssize_t recv(int sockfd, void *buf, size_t len, int flags){
       shm_write(1);
       while(!(ret_val=shm_read(sockfd,buf,len,0)));
     }
+    if(ret_val<0 && replay_stopped)
+      ret_val=original_recv(sockfd,buf,len,flags);
   }
   else{
     if(!disable_shmsync && check_fd(sockfd,SESSION_FD))
@@ -1445,6 +1495,8 @@ ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockaddr *
     ((struct sockaddr_in*)src_addr)->sin_port=0x8383;
     ((struct sockaddr_in*)src_addr)->sin_addr.s_addr=0x100007f;
     while(!(ret_val=shm_read(sockfd,buf,len,0)));
+    if(ret_val<0 && replay_stopped)
+      ret_val=original_recvfrom(sockfd,buf,len,flags,src_addr,addrlen);
   }
   else{
     if(!disable_shmsync && check_fd(sockfd,SESSION_FD))
@@ -1468,7 +1520,7 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags){
       do{
         tmp=shm_read(sockfd,msg->msg_iov[i].iov_base,msg->msg_iov[i].iov_len,0);
         if(tmp<0)
-          return -1;
+          return replay_stopped && i==0 ? original_recvmsg(sockfd,msg,flags) : -1;
       }while(tmp==0);
       ret_val+=tmp;
     }
@@ -1505,7 +1557,7 @@ int recvmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags, s
     do{
       tmp=shm_read(sockfd,msgvec[0].msg_hdr.msg_iov[0].iov_base,msgvec[0].msg_hdr.msg_iov[0].iov_len,0);
       if(tmp<0)
-        return -1;
+        return replay_stopped ? original_recvmmsg(sockfd,msgvec,vlen,flags,timeout) : -1;
     }while(tmp==0);
     msgvec[0].msg_len=tmp;
     if(msgvec[0].msg_hdr.msg_name){
@@ -1532,6 +1584,8 @@ ssize_t read(int fd, void * buf, size_t count) {
   if(!disable_shm && check_fd(fd,SESSION_FD)){
     shm_write(1);
     while(!(ret_val=shm_read(fd,buf,count,0)));
+    if(ret_val<0 && replay_stopped)
+      ret_val=original_read(fd,buf,count);
   }
   else{
     if(!disable_shmsync && check_fd(fd,SESSION_FD))

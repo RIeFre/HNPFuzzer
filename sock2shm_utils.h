@@ -13,6 +13,9 @@
 #define SHM_ENV_CHECK_VAR "__AFL_SHM_CHECK_ID" 
 #define ENV_PROTOCOL_TYPE "__AFL_PROTOCOL_TYPE"
 #define ENV_IS_KILL "__AFL_KILL_ON"
+/* Set by hnp-replay: end each session as a coverage replay does (SIGTERM,
+   bound, SIGKILL) instead of as the fuzzer does. */
+#define ENV_REPLAY_STOP "__HNP_REPLAY_STOP"
 #define gettidv() (syscall(__NR_gettid))
 #define futex_wait(addr,val,timeout) (syscall(SYS_futex,addr,FUTEX_WAIT,val,timeout,NULL,0)) 
 #define futex_wake(addr,val) (syscall(SYS_futex,addr,FUTEX_WAKE,val,NULL,NULL,0)) 
