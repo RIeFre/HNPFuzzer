@@ -201,7 +201,11 @@ static void setup_shm(){
    while the target blocks there, so a handler interrupts it as in an
    unwrapped server (EINTR, or a restart under SA_RESTART). A datagram
    session stops too instead of exiting, and a leaky target does not exit
-   after its only session. Fuzzing never sets it. */
+   after its only session. The session itself runs as under fuzzing,
+   signal() wrapper included; just before that SIGSTOP the target gets its
+   own signal() handlers back (replay_restore_handlers), so the stop signal
+   meets what an unwrapped server installed and SIG_IGN stays visible to
+   hnp-replay. Fuzzing never sets it. */
 static int replay_stop;
 static volatile int replay_stopped;
 
@@ -282,6 +286,19 @@ void new_sighandler(int signum)
   kill(getpid(), signum);
 }
 
+static void replay_restore_handlers(){
+  struct sigaction action;
+  int signum;
+
+  if(!original_signal)
+    original_signal=dlsym(RTLD_NEXT,"signal");
+  for(signum=1;signum<__SIGRTMIN;signum++){
+    if(sigaction(signum,NULL,&action) || action.sa_handler!=new_sighandler)
+      continue;
+    original_signal(signum,original_sighandlers[signum]);
+  }
+}
+
 static void reset_loop_cnt(){
   poll_loop_cnt=0;
   epoll_loop_cnt=0;
@@ -328,6 +345,7 @@ int session_end(){
     if(!replay_stop)
       exit(0);
     if(!replay_stopped){
+      replay_restore_handlers();
       raise(SIGSTOP);
       replay_stopped=1;
     }
@@ -365,6 +383,8 @@ static void check_global_state(){
 void suspend(){
   reset_loop_cnt();
   if(!is_kill && socket_type!=SOCK_DGRAM){  // Can't determine when to end a session in connectionless protocol udp
+    if(replay_stop)
+      replay_restore_handlers();
     raise(SIGSTOP);
     if(replay_stop)
       replay_stopped=1;
@@ -703,9 +723,8 @@ sighandler_t signal(int signum, sighandler_t handler){
   if(!original_signal)
     original_signal=dlsym(RTLD_NEXT,"signal");
   
-  /* Replay: the target's own disposition, so the stop signal meets what an
-     unwrapped server installed (SIG_IGN stays visible to hnp-replay). */
-  if(replay_stop)
+  /* After the replay stop the target's own calls pass through. */
+  if(replay_stopped)
     return original_signal(signum,handler);
   if(signum<__SIGRTMIN){
     original_sighandlers[signum]=handler;
