@@ -228,15 +228,23 @@ __attribute__((constructor)) void init_sock2shm(){
     setup_shm();
 }
 
-static int check_fd(int fd,int target){
-  if(replay_stopped || fd<0 || !fd_map || !session_msg->is_init)
-    return 0;
-  
+/* Grow fd_map (new entries zeroed) so fd is a valid index. Every write to
+   fd_map[fd] needs this first: a server whose sockets get descriptors past
+   MAX_FD (OwnTone listens on fd 90) otherwise writes past the block and
+   corrupts the heap. */
+static void fd_map_fit(int fd){
   while(fd>=max_fd){
     max_fd<<=1;
     fd_map=ck_realloc(fd_map,max_fd*sizeof(int));
     memset(&fd_map[(max_fd>>1)],0,max_fd<<1);
   }
+}
+
+static int check_fd(int fd,int target){
+  if(replay_stopped || fd<0 || !fd_map || !session_msg->is_init)
+    return 0;
+
+  fd_map_fit(fd);
 
   return fd_map[fd]&target;
 }
@@ -870,7 +878,8 @@ int dup(int oldfd){
   ret_val=original_dup(oldfd);
   
   if(session_msg->is_init && ret_val>=0 && fd_map){
-    check_fd(ret_val,OTHER); // just expand the fd_map if in need
+    /* check_fd() does not grow the map once the replay has stopped. */
+    fd_map_fit(oldfd>ret_val ? oldfd : ret_val);
     fd_map[ret_val]=fd_map[oldfd];
   }
   
@@ -899,7 +908,8 @@ int dup2(int oldfd, int newfd){
     original_dup2=dlsym(RTLD_NEXT,"dup2");
   ret_val=original_dup2(oldfd,newfd);
   if(session_msg->is_init && ret_val>=0 && fd_map){
-    check_fd(ret_val,OTHER);
+    /* check_fd() does not grow the map once the replay has stopped. */
+    fd_map_fit(oldfd>ret_val ? oldfd : ret_val);
     fd_map[ret_val]=fd_map[oldfd];
   }
   
@@ -1088,12 +1098,14 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event){
   if(op==EPOLL_CTL_ADD){
     if(check_fd(fd,SESSION_FD)){
       epoll_session_fd=epfd;
+      fd_map_fit(epfd);
       fd_map[epfd]|=E_SESSION_FD;
       if(event)
         session_payload_save(epfd,event->data);
     }
     else if(check_fd(fd,SERVER_FD)){
       epoll_server_fd=epfd;
+      fd_map_fit(epfd);
       fd_map[epfd]|=E_SERVER_FD;
     }
   }
@@ -1101,12 +1113,14 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event){
     if(check_fd(fd,SESSION_FD)){
       //epoll_session_fd=-402;
       epoll_session_fd=next_dup_fd(E_SESSION_FD);
+      fd_map_fit(epfd);
       fd_map[epfd]&=~E_SESSION_FD;
       session_payload_del(epfd);
     }
     else if(check_fd(fd,SERVER_FD)){
       //epoll_server_fd=-401;
       epoll_server_fd=next_dup_fd(E_SERVER_FD);
+      fd_map_fit(epfd);
       fd_map[epfd]&=~E_SERVER_FD;
     }
   }
@@ -1173,7 +1187,7 @@ static int extract_select_fd(int nfds,fd_set *restrict fds,int target){
   if(!fd_map)
     return -1;
   
-  for(i=0;i<nfds;i++){
+  for(i=0;i<nfds && i<max_fd;i++){
     if(fd_map[i]&target && FD_ISSET(i,fds))
       return i;
   }
@@ -1297,6 +1311,7 @@ int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen){
     getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &type, &length);
     if(type==socket_type){
       session_init();
+      fd_map_fit(sockfd);
       if(socket_type==SOCK_DGRAM){
         session_fd = sockfd;
         fd_map[sockfd] |= SESSION_FD;
@@ -1341,6 +1356,7 @@ int accept(int sockfd, struct sockaddr *restrict addr, socklen_t *restrict addrl
   ret_val=original_accept(sockfd,addr,addrlen);
   if(check_fd(sockfd,SERVER_FD) && ret_val>=0){
     session_fd=ret_val;
+    fd_map_fit(ret_val);
     fd_map[ret_val]|=SESSION_FD;
     __sync_fetch_and_add(proc_ref_cnt,1);
   }
@@ -1388,6 +1404,7 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags){
   
   if(check_fd(sockfd,SERVER_FD) && ret_val>=0){
     session_fd=ret_val;
+    fd_map_fit(ret_val);
     fd_map[ret_val]|=SESSION_FD;
     __sync_fetch_and_add(proc_ref_cnt,1);
   }
